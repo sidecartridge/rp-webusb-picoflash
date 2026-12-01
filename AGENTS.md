@@ -22,6 +22,11 @@ This project is the `rp-webusb-picoflash` utility page. It provides a WebUSB UF2
 - Run `python3 tools/check-devices.py` before every PR that touches the catalog (`--offline` skips the URL checks).
 - Hardware is "board revision N", software is "firmware vX.Y.Z"; never a bare "v3". The Amiga product is the "Kickstart Multi ROM". Catalog `id`s keep their old spelling.
 - Releasing: upload the `.uf2` to S3 first, then merge the catalog PR that points to it.
+- The release workflow of `rp2-atarist-rpikb-booster` also writes the catalog: on each `v*` tag its `webflash_devices.py` adds the keyboard emulator firmware to `keyboardemulator-croissant-family` and `keyboardemulator-souffle-family`, runs `tools/check-devices.py devices.json` and opens a PR here. It copies the first entry whose id starts with `keyboardemulator-<board>-release`/`-debug` and rewrites the file as `json.dumps(indent=2, ensure_ascii=False)` plus a newline (the file's exact form today). Do not rename those families, break that id pattern, list an older entry before the newest, format `devices.json` another way, or change the checker's arguments or exit codes without updating that script.
+
+## Planning backlog
+- `docs/epics/` (iterations, epics, stories, decisions, `cockpit.sh`) is git-ignored and local only; GitHub Pages would publish it otherwise. Rules are in `docs/epics/README.md`.
+- Never name an epic, story, iteration, decision (`D-NN`) or constraint (`C-NN`), or a `docs/` path, in anything committed: code, docs, `devices.json`, commit messages, branch names, PRs. Check before a PR: `git grep -nIiE "EPIC-|STORY-|docs/epics|\b[CD]-[0-9]{2}\b" -- ':!CLAUDE.md' ':!AGENTS.md' ':!.gitignore'` comes back empty.
 
 ## Files of interest
 - `index.html` - the installer.
