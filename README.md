@@ -1,14 +1,16 @@
 # rp-webusb-picoflash
 
-A single-file WebUSB UF2 flasher for RP2040 and RP2350 devices in BOOTSEL mode.
+A WebUSB firmware installer for SidecarTridge products built on RP2040 and RP2350 microcontrollers in BOOTSEL mode.
 
-This project runs fully in the browser (Chromium-based only) and uses the ROM vendor protocol (picotool-style), not the mass-storage UF2 drag & drop path.
+This project runs fully in the browser (Chromium-based only) and flashes through the ROM vendor protocol (picotool-style). On Windows it also offers copying the UF2 to the BOOTSEL drive as a fallback when WebUSB cannot claim the device.
 
 ## Features
 
-- Load UF2 in the browser (no helper app).
-- Optional erase before write.
+- Detects the connected MCU (RP2040 or RP2350) and shows only the firmware built for it.
+- Firmware catalog (`devices.json`), downloaded in the browser (no helper app).
+- Optional erase before write (on by default) and optional verify after write.
 - Progress feedback with color phases: load (blue), erase (red), write (green).
+- Shows manual-install instructions on browsers without WebUSB.
 - Simple UI and plain JavaScript (no build step).
 
 ## Requirements
@@ -21,25 +23,30 @@ The installer is hosted at https://webflash.sidecartridge.com (GitHub Pages behi
 
 ## Usage
 
-1. Open https://webflash.sidecartridge.com (or `index.html` locally) in a Chromium-based browser.
-2. Click **Select UF2** and choose your file.
-3. Put the device into BOOTSEL mode and plug it in.
-4. Click **Flash** and select the device in the WebUSB dialog.
-5. Watch the progress log and bar.
+1. Open https://webflash.sidecartridge.com in a Chromium-based browser.
+2. Put the device into BOOTSEL mode, plug it in, and click **Detect MCU** (step 1).
+3. Pick the product and firmware, then click **Load firmware** (step 2).
+4. Click **Grant USB access**, select the device in the WebUSB dialog, then click **Flash** (step 3). On Windows, **Copy to BOOTSEL drive** is the alternative if flashing over WebUSB fails.
+5. Follow the post-install notes shown when flashing finishes (step 4).
 
 ## Notes
 
 - BOOTSEL mode is required for ROM flashing.
-- The flasher uses the ROM vendor interface (not MSC), so it streams commands directly.
 - If reboot fails at the end, unplug/replug the device.
 
 ## Development
 
-Everything is in a single file:
+There is no build and no dependencies. Serve the folder over HTTP, because the page loads `devices.json` with a relative URL that Chromium blocks on `file://`:
 
-- `index.html`
+```
+python3 -m http.server 8000
+```
 
-No build or dependencies required.
+Then open http://localhost:8000 in a Chromium-based browser.
+
+- `index.html` - the installer.
+- `devices.json` - the firmware catalog. Check it before opening a PR: `python3 tools/check-devices.py` (add `--offline` to skip the download checks).
+- `picotoolweb.html` - a developer page for sending raw PicoBoot commands to a BOOTSEL device.
 
 ## License
 
