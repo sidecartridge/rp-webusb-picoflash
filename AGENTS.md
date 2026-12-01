@@ -26,7 +26,12 @@ This project is the `rp-webusb-picoflash` utility page. It provides a WebUSB UF2
 
 ## Planning backlog
 - `docs/epics/` (iterations, epics, stories, decisions, `cockpit.sh`) is git-ignored and local only; GitHub Pages would publish it otherwise. Rules are in `docs/epics/README.md`.
-- Never name an epic, story, iteration, decision (`D-NN`) or constraint (`C-NN`), or a `docs/` path, in anything committed: code, docs, `devices.json`, commit messages, branch names, PRs. Check before a PR: `git grep -nIiE "EPIC-|STORY-|docs/epics|\b[CD]-[0-9]{2}\b" -- ':!CLAUDE.md' ':!AGENTS.md' ':!.gitignore'` comes back empty.
+- Never name an epic, story, iteration, decision (`D-NN`) or constraint (`C-NN`), or a `docs/` path, in anything committed: code, docs, `devices.json`, commit messages, PRs. Epic branch names (`epic/NN-<slug>`) are the one exception. Check before a PR: `git grep -nIiE "EPIC-|STORY-|docs/epics|\b[CD]-[0-9]{2}\b" -- ':!CLAUDE.md' ':!AGENTS.md' ':!.gitignore'` comes back empty.
+
+## Release workflow
+- A version starts with `release/vX.Y.Z` cut from `main` (`vX.Y.Z` = `version.txt`); each epic gets `epic/NN-<slug>` cut from it, and the `version.txt` bump is the first epic's first change.
+- Epic PRs target `release/vX.Y.Z`, never `main` (merging to `main` deploys the live site). Catalog-only `devices.json` PRs, including the release bot's, still go to `main`; the release branch merges `main` before the release gate.
+- `main` receives the release branch once, after the release gate's hardware checks; then the `vX.Y.Z` tag is pushed. Merge commits for PRs; commit, push, tag and merge only when Diego asks.
 
 ## Files of interest
 - `index.html` - the installer.
