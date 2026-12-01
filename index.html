@@ -519,6 +519,9 @@ progress.progress-verify::-moz-progress-bar {
             Verify after write
           </label>
         </div>
+        <div id="eraseVerifyWarning" style="margin-top:8px; color:#fde047; display:none;">
+          Erase and Verify are both off: the firmware is written over the old contents and nothing checks the result. Turn one of them on unless the flash is known to be blank.
+        </div>
         <div id="deviceWarning" style="margin-top:8px; color:#93c5fd; display:none;">
           RP2040 detected. Web flashing is enabled.
         </div>
@@ -590,7 +593,28 @@ const CMD_REBOOT2 = 0x0A;
 const REBOOT2_FLAG_REBOOT_TYPE_NORMAL = 0x0;
 
 const FLASH_BASE = 0x10000000;
+const FLASH_END = 0x11000000; // end of the 16 MB flash window the bootroms accept
 const SECTOR = 4096;
+const PAGE = 256;
+// UF2 family ids each MCU's bootrom accepts (RP2350: ARM secure, RISC-V, absolute).
+const UF2_FAMILIES = {
+  RP2040: [0xe48bff56],
+  RP2350: [0xe48bff59, 0xe48bff5a, 0xe48bff57]
+};
+// Erase up to 64 KB per command (the bootrom erases the range 4 KB sector by sector, so the
+// erase timeout grows with the size); write and read up to 32 KB per command (the bootrom
+// streams them through 256-byte pages). picotool sends
+// batches of 1% of the image, so commands this size are well within what boards handle.
+const ERASE_CHUNK = 64 * 1024;
+const XFER_CHUNK = 32 * 1024;
+const PICOBOOT_IF_CMD_STATUS = 0x42;
+const PICOBOOT_STATUS_NAMES = {
+  0: "OK", 1: "UNKNOWN_CMD", 2: "INVALID_CMD_LENGTH", 3: "INVALID_TRANSFER_LENGTH",
+  4: "INVALID_ADDRESS", 5: "BAD_ALIGNMENT", 6: "INTERLEAVED_WRITE", 7: "REBOOTING",
+  8: "UNKNOWN_ERROR", 9: "INVALID_STATE", 10: "NOT_PERMITTED", 11: "INVALID_ARG",
+  12: "BUFFER_TOO_SMALL", 13: "PRECONDITION_NOT_MET", 14: "MODIFIED_DATA", 15: "INVALID_DATA",
+  16: "NOT_FOUND", 17: "UNSUPPORTED_MODIFICATION"
+};
 
 let uf2 = null;
 let uf2Bytes = null;
@@ -618,6 +642,7 @@ const flashBtn = document.getElementById("flash");
 const grantUsbBtn = document.getElementById("grantUsb");
 const eraseToggle = document.getElementById("doErase");
 const verifyToggle = document.getElementById("doVerify");
+const eraseVerifyWarningEl = document.getElementById("eraseVerifyWarning");
 const restartBtn = document.getElementById("restart");
 const flashControlsEl = document.getElementById("flashControls");
 const fileNameEl = document.getElementById("fileName");
@@ -651,6 +676,13 @@ const familyNameEl = document.getElementById("familyName");
 const familyDescriptionEl = document.getElementById("familyDescription");
 const postInstallEl = document.getElementById("postInstall");
 
+// Leaving the page (back, reload, closing the tab) mid-flash aborts the write: ask first.
+window.addEventListener("beforeunload", event => {
+  if (!flashingActive) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
+
 if (backLink) {
   backLink.addEventListener("click", event => {
     event.preventDefault();
@@ -662,10 +694,22 @@ if (backLink) {
   });
 }
 
+// Append one text node per line (no copy of the whole log), keep the last LOG_MAX_LINES lines,
+// and scroll at most once per frame: reading scrollHeight on every line forced a layout each
+// time and slowed long sessions down to seconds per flash.
+const LOG_MAX_LINES = 3000;
+let logScrollPending = false;
 const log = m => {
   const ts = new Date().toLocaleTimeString();
-  logEl.textContent += `[${ts}] ${m}\n`;
-  logEl.scrollTop = logEl.scrollHeight;
+  logEl.appendChild(document.createTextNode(`[${ts}] ${m}\n`));
+  while (logEl.childNodes.length > LOG_MAX_LINES) logEl.removeChild(logEl.firstChild);
+  if (!logScrollPending) {
+    logScrollPending = true;
+    requestAnimationFrame(() => {
+      logScrollPending = false;
+      logEl.scrollTop = logEl.scrollHeight;
+    });
+  }
 };
 
 const HELP = {
@@ -674,21 +718,27 @@ const HELP = {
   detecting: "Choose the board in the browser dialog. If the list is empty, the board is not in BOOTSEL: unplug it, hold BOOTSEL while plugging it back in, and click Detect MCU again.",
   detectFailed: "No board in BOOTSEL was found. Unplug it, hold the BOOTSEL or BOOT button while plugging it back in, then click Detect MCU again. Check that the USB cable carries data, not only power. In BOOTSEL a drive named RPI-RP2 or RP2350 appears on your computer.",
   detected: mcu => `${mcu} detected. In step 2, pick the device family and the firmware, then click Load firmware.`,
-  catalogFailed: "The firmware list could not be downloaded. Reload the page and try again.",
+  catalogFailed: "The firmware list could not be downloaded. Check your internet connection, then unplug and replug the board (or click Detect MCU) to try again, or reload the page.",
   downloading: "Downloading the firmware. Keep the board plugged in.",
   downloadFailed: "The firmware could not be downloaded. Check your internet connection and click Load firmware again.",
+  badImage: reason => `This firmware file cannot be flashed on this board (${reason}). Pick another firmware, and tell SidecarTridge about the file.`,
   manual: "Download the firmware with the button above and copy the file to the RPI-RP2 or RP2350 drive. The board restarts by itself when the copy finishes.",
   step3: "Click Grant USB access, choose the board in the browser dialog, then click Flash. Keep the board plugged in until step 4.",
   step3Windows: " On Windows, if flashing stops at \"Claim interface\", use Copy to BOOTSEL drive below instead. It needs no USB driver.",
   granted: "USB access granted. Click Flash and keep the board plugged in until step 4.",
+  boardReady: "Board connected and the firmware is loaded. Click Flash and keep the board plugged in until step 4.",
+  nextBoard: "The firmware stays loaded. Put the next board in BOOTSEL mode and plug it in. If Flash does not become available, click Grant USB access and choose the board (each new RP2350 board needs this once), then click Flash.",
   grantCanceled: "No board was selected. Click Grant USB access and pick the board in the dialog.",
   flashing: "Flashing. Do not unplug the board.",
   claimFailed: "The browser could not open the board's USB interface. This is a Windows driver problem, not a board problem. Use Copy to BOOTSEL drive below. It needs no driver.",
   flashFailed: "Flashing failed. Unplug the board, put it back in BOOTSEL mode, and try again.",
   copying: "Copying the firmware to the drive. Do not unplug the board. The drive disappears by itself when the copy finishes.",
+  driveNotBootsel: "That folder is not the board's BOOTSEL drive (it has no INFO_UF2.TXT). Click Copy to BOOTSEL drive again and pick the drive named RPI-RP2 or RP2350.",
+  driveWrongBoard: mcu => `That BOOTSEL drive belongs to a different chip than the ${mcu} detected in step 1. Pick the right drive, or start again from step 1.`,
   copyFailed: "The copy did not complete. Unplug the board, put it back in BOOTSEL mode, and click Copy to BOOTSEL drive again.",
   unplugged: "The board was unplugged. Put it back in BOOTSEL mode and click Detect MCU.",
-  done: "Done. The board has restarted with the new firmware. Follow the instructions in step 4."
+  done: "Done. The board has restarted with the new firmware. Follow the instructions in step 4.",
+  doneNoReboot: "The firmware is written, but the board did not restart by itself. Unplug it and plug it back in to start the new firmware, then follow step 4."
 };
 
 function setHelp(text) {
@@ -706,13 +756,14 @@ function helpForFlashError(message) {
 function usbFilters() {
   return [
     { vendorId: VID, productId: PICOBOOT_PID_RP2040 },
-    { vendorId: VID, productId: PICOBOOT_PID_RP2350 },
-    { vendorId: VID }
+    { vendorId: VID, productId: PICOBOOT_PID_RP2350 }
   ];
 }
 
+// Only the bootrom's PicoBoot devices count: a board running its application (also VID 0x2E8A,
+// another PID) is not a flashing target.
 function isBootselCandidate(dev) {
-  return !!dev && dev.vendorId === VID;
+  return !!dev && dev.vendorId === VID && getMcuForDevice(dev) !== null;
 }
 
 async function selectUsbDeviceForFlash() {
@@ -731,6 +782,10 @@ async function selectUsbDeviceForFlash() {
   return requested;
 }
 
+[eraseToggle, verifyToggle].forEach(el => {
+  if (el) el.addEventListener("change", updateFlashEnabled);
+});
+
 if (logToggleBtn) {
   logToggleBtn.addEventListener("click", () => {
     const isHidden = logEl.style.display === "none";
@@ -741,8 +796,8 @@ if (logToggleBtn) {
 
 function updateFlashEnabled() {
   const mcuReady = !!detectedMcu;
-  flashBtn.disabled = !(uf2 && bootselDetected && mcuReady) || !webUsbSupported || flashingActive;
-  if (grantUsbBtn) grantUsbBtn.disabled = !webUsbSupported || flashingActive;
+  flashBtn.disabled = !(uf2 && bootselDetected && mcuReady) || !webUsbSupported || flashingActive || loadingFirmware || detectingMcu;
+  if (grantUsbBtn) grantUsbBtn.disabled = !webUsbSupported || flashingActive || detectingMcu;
   if (detectMcuBtn) detectMcuBtn.disabled = !webUsbSupported || detectingMcu || loadingFirmware || flashingActive;
   if (eraseToggle) eraseToggle.disabled = flashingActive;
   if (verifyToggle) verifyToggle.disabled = flashingActive;
@@ -754,6 +809,9 @@ function updateFlashEnabled() {
     driveFlashEl.style.display = showDrive ? "block" : "none";
   }
   if (driveFlashBtn) driveFlashBtn.disabled = flashingActive;
+  if (eraseVerifyWarningEl && eraseToggle && verifyToggle) {
+    eraseVerifyWarningEl.style.display = !eraseToggle.checked && !verifyToggle.checked ? "block" : "none";
+  }
   updateFlashLabel();
 }
 
@@ -877,6 +935,8 @@ function applyDetectedMcu(mcu, opts = {}) {
   const { resetSelection = true, announceChange = false } = opts;
   const changed = detectedMcu !== mcu;
   detectedMcu = mcu;
+  // A board was detected: if the catalog download failed earlier, try it again now.
+  if (mcu && !deviceCatalog && !deviceCatalogPromise) loadFirmwareCatalog().catch(() => {});
   updateMcuDetectedLabel();
   if (resetSelection && changed) {
     resetFirmwareSelectionState();
@@ -1026,6 +1086,7 @@ async function loadFirmwareCatalog() {
       familySelect.innerHTML = "<option value=\"\">Failed to load devices.json</option>";
     }
     setHelp(HELP.catalogFailed);
+    deviceCatalogPromise = null; // let the next attempt fetch again
     throw err;
   }
   return deviceCatalog;
@@ -1119,8 +1180,74 @@ function renderFirmwares(familyIndex) {
   });
 }
 
+// A loaded image belongs to the selection it was loaded for: changing the family or firmware
+// drops it, so Flash can never write one firmware under another one's name and checks.
+function dropLoadedImage() {
+  if (!uf2 && !uf2Bytes) return;
+  uf2 = null;
+  uf2Bytes = null;
+  if (fileNameEl) fileNameEl.textContent = "File name: (none)";
+  setProgressValue(0);
+  if (webUsbSupported && detectedMcu) {
+    setStepState(step2El, [step1El]);
+    setStep1Header();
+    setStepHeader(step2El, "Ready");
+    setStepHeader(step3El, "Pending");
+    setHelp(HELP.detected(detectedMcu));
+  }
+  log("Firmware selection changed. Click Load firmware to load the new one.");
+  updateFlashEnabled();
+}
+
+// While a flash or drive copy runs, the family, firmware and Load controls are locked: the
+// flash works on the image and firmware it started with.
+function setSelectionLocked(locked) {
+  if (familySelect) familySelect.disabled = locked || visibleFamilies.length === 0 || (webUsbSupported && !detectedMcu);
+  if (firmwareSelect) firmwareSelect.disabled = locked || visibleFirmwares.length === 0;
+  if (loadFirmwareBtn) loadFirmwareBtn.disabled = locked || !firmwareMeta;
+}
+
+// Download with a stall guard: abort when no data arrives for idleMs (a slow but moving
+// download of a large image is fine; a dead connection no longer leaves "Downloading" forever).
+const FETCH_IDLE_TIMEOUT_MS = 30000;
+async function fetchWithIdleTimeout(url, idleMs) {
+  const controller = new AbortController();
+  let timer = null;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), idleMs);
+  };
+  try {
+    arm();
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error("Unable to download UF2 file");
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      arm();
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.length;
+    }
+    return out.buffer;
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error(`Download stalled: no data for ${idleMs / 1000} s`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function loadFirmwareSelection() {
-  if (!firmwareMeta || loadingFirmware) return;
+  if (!firmwareMeta || loadingFirmware || flashingActive) return;
   if (!webUsbSupported) {
     setStepState(step3El, [step1El, step2El]);
     setStep1Header();
@@ -1143,19 +1270,22 @@ async function loadFirmwareSelection() {
     setStepState(step2El, [step1El]);
     setStepHeader(step2El, "Working");
     if (fileNameEl) fileNameEl.textContent = `File name: ${meta.uf2_url.split("/").pop()}`;
-    const response = await fetch(meta.uf2_url);
-    if (!response.ok) throw new Error("Unable to download UF2 file");
-    const buf = await response.arrayBuffer();
+    const buf = await fetchWithIdleTimeout(meta.uf2_url, FETCH_IDLE_TIMEOUT_MS);
     if (firmwareMeta !== meta) throw new Error("Firmware selection changed during download");
     setProgressMode("progress-load");
     setProgressValue(0);
     uf2Bytes = new Uint8Array(buf);
-    uf2 = await parseUF2(buf, progress => {
-      setProgressValue(progress);
-      if (progress % 10 === 0) {
-        log(`Parsing UF2... ${progress}%`);
-      }
-    });
+    try {
+      uf2 = await parseUF2(buf, progress => {
+        setProgressValue(progress);
+        if (progress % 10 === 0) {
+          log(`Parsing UF2... ${progress}%`);
+        }
+      }, detectedMcu);
+    } catch (err) {
+      err.badImage = true;
+      throw err;
+    }
     log(`Blocks: ${uf2.blocks.length}`);
     log(`Erase ranges: ${uf2.ranges.length}`);
     setStepState(step3El, [step1El, step2El]);
@@ -1167,7 +1297,7 @@ async function loadFirmwareSelection() {
     uf2 = null;
     uf2Bytes = null;
     setStepHeader(step2El, "Ready");
-    setHelp(HELP.downloadFailed);
+    setHelp(err.badImage ? HELP.badImage(err.message) : HELP.downloadFailed);
     log("ERROR: " + err.message);
   } finally {
     loadingFirmware = false;
@@ -1180,12 +1310,16 @@ async function loadFirmwareSelection() {
 
 if (familySelect) {
   familySelect.addEventListener("change", event => {
+    if (flashingActive) return;
+    dropLoadedImage();
     renderFirmwares(event.target.value);
   });
 }
 
 if (firmwareSelect) {
   firmwareSelect.addEventListener("change", event => {
+    if (flashingActive) return;
+    dropLoadedImage();
     const familyIndex = familySelect.value;
     const fwIndex = event.target.value;
     if (familyIndex === "" || fwIndex === "") {
@@ -1275,7 +1409,7 @@ if (grantUsbBtn) {
       log("Web flashing is not supported in this browser.");
       return;
     }
-    if (flashingActive) return;
+    if (flashingActive || detectingMcu) return;
     grantUsbBtn.disabled = true;
     try {
       log("Requesting USB access...");
@@ -1298,12 +1432,12 @@ if (grantUsbBtn) {
   });
 }
 
-function showFlashSuccess() {
+function showFlashSuccess(meta) {
   setStepState(step4El, [step1El, step2El, step3El]);
   setStepHeader(step3El, "Complete");
   setStepHeader(step4El, "Success");
-  if (postInstallEl && firmwareMeta) {
-    postInstallEl.innerHTML = sanitizeAllowedHtml(firmwareMeta.post_install_html);
+  if (postInstallEl && meta) {
+    postInstallEl.innerHTML = sanitizeAllowedHtml(meta.post_install_html);
   }
   if (flashAgainBtn) {
     flashAgainBtn.style.display = "inline-block";
@@ -1312,12 +1446,34 @@ function showFlashSuccess() {
   setHelp(HELP.done);
 }
 
+// The picked folder must be the bootrom's drive: it has INFO_UF2.TXT ("UF2 Bootloader ...").
+// The RP2040 bootrom always reports Board-ID RPI-RP2; an RP2350 reports RP2350 unless its OTP
+// white-labels the drive, so an RP2350 drive is any BOOTSEL drive that is not RPI-RP2.
+async function checkBootselDrive(dir, mcu) {
+  let text = "";
+  try {
+    const file = await (await dir.getFileHandle("INFO_UF2.TXT")).getFile();
+    text = await file.text();
+  } catch (_) {}
+  if (!/^UF2 Bootloader/.test(text)) {
+    return { help: HELP.driveNotBootsel, message: `"${dir.name}" is not a BOOTSEL drive (no INFO_UF2.TXT).` };
+  }
+  const match = text.match(/^Board-ID:\s*(.*)$/m);
+  const boardId = match ? match[1].trim() : "";
+  if ((mcu === "RP2040") !== (boardId === "RPI-RP2")) {
+    return { help: HELP.driveWrongBoard(mcu), message: `Drive "${dir.name}" reports Board-ID ${boardId || "(none)"}, but the detected chip is ${mcu}.` };
+  }
+  return null;
+}
+
 // Driver-free path: write the UF2 into the bootrom's mass-storage drive.
 // The bootrom flashes any sector carrying the UF2 magic regardless of file
 // name, then reboots after the last block, so the drive vanishes before the
 // write stream can be closed. Treat that as success once every byte is out.
 async function flashViaDrive() {
   if (!uf2Bytes || flashingActive) return;
+  const bytes = uf2Bytes;
+  const meta = firmwareMeta;
   let dir;
   try {
     dir = await window.showDirectoryPicker({ mode: "readwrite", id: "bootsel-drive" });
@@ -1325,12 +1481,19 @@ async function flashViaDrive() {
     if (err.name !== "AbortError") log(`ERROR: ${err.message}`);
     return;
   }
+  const problem = await checkBootselDrive(dir, detectedMcu);
+  if (problem) {
+    setHelp(problem.help);
+    log(`ERROR: ${problem.message}`);
+    return;
+  }
 
-  const total = uf2Bytes.length;
+  const total = bytes.length;
   const CHUNK = 64 * 1024;
   let written = 0;
   flashingActive = true;
   awaitingPostFlashConfirm = true;
+  setSelectionLocked(true);
   updateFlashEnabled();
   setStepState(step3El, [step1El, step2El]);
   setStepHeader(step3El, "Working");
@@ -1339,7 +1502,7 @@ async function flashViaDrive() {
   setHelp(HELP.copying);
   log(`Copying UF2 to drive "${dir.name}"...`);
   try {
-    const fileName = firmwareMeta.uf2_url.split("/").pop();
+    const fileName = meta.uf2_url.split("/").pop();
     log(`Creating ${fileName}...`);
     const handle = await dir.getFileHandle(fileName, { create: true });
     log("Opening write stream...");
@@ -1348,7 +1511,7 @@ async function flashViaDrive() {
     let lastLogged = 0;
     while (written < total) {
       const end = Math.min(written + CHUNK, total);
-      await writable.write(uf2Bytes.subarray(written, end));
+      await writable.write(bytes.subarray(written, end));
       written = end;
       const pct = Math.round(written * 100 / total);
       setProgressValue(pct);
@@ -1365,14 +1528,14 @@ async function flashViaDrive() {
     }
     setProgressValue(100);
     log("Copy complete.");
-    showFlashSuccess();
+    showFlashSuccess(meta);
   } catch (err) {
     if (written + CHUNK >= total) {
       // The bootrom reboots as soon as the final block lands, which can
       // fail the last write from the browser's point of view.
       setProgressValue(100);
       log(`Drive disappeared during the final write (${err.message}). The device rebooted, so the copy completed.`);
-      showFlashSuccess();
+      showFlashSuccess(meta);
     } else {
       awaitingPostFlashConfirm = false;
       setStepHeader(step3El, "Ready");
@@ -1381,6 +1544,7 @@ async function flashViaDrive() {
     }
   } finally {
     flashingActive = false;
+    setSelectionLocked(false);
     updateFlashEnabled();
   }
 }
@@ -1390,7 +1554,7 @@ if (driveFlashBtn) {
 }
 
 document.getElementById("flash").onclick = async () => {
-  if (flashingActive) return;
+  if (flashingActive || loadingFirmware || detectingMcu) return;
   awaitingPostFlashConfirm = false;
   if (!detectedMcu) {
     log("Please complete Step 1 and detect MCU before flashing.");
@@ -1401,14 +1565,18 @@ document.getElementById("flash").onclick = async () => {
     log("Web flashing is not supported in this browser. Use the manual BOOTSEL procedure.");
     return;
   }
+  const image = uf2;
+  const meta = firmwareMeta;
 
   let pico = null;
+  let openedDevice = null;
   try {
     setStepState(step3El, [step1El, step2El]);
     setStep1Header();
     setStepHeader(step2El, "Complete");
     setStepHeader(step3El, "Working");
     flashingActive = true;
+    setSelectionLocked(true);
     updateFlashEnabled();
     setHelp(HELP.flashing);
     const dev = await selectUsbDeviceForFlash();
@@ -1424,7 +1592,7 @@ document.getElementById("flash").onclick = async () => {
     if (!detectedMcu || detectedMcu !== connectedMcu) {
       throw new Error(`Detected MCU (${detectedMcu || "none"}) does not match connected device (${connectedMcu}). Please run Step 1 again.`);
     }
-    if (!firmwareMeta || (firmwareMeta.device_type || "").toUpperCase() !== connectedMcu) {
+    if (!meta || (meta.device_type || "").toUpperCase() !== connectedMcu) {
       throw new Error(`Selected firmware is not compatible with ${connectedMcu}. Please select firmware again.`);
     }
     bootselPermitted = true;
@@ -1436,6 +1604,7 @@ document.getElementById("flash").onclick = async () => {
     }
 
     await dev.open();
+    openedDevice = dev;
     if (!dev.configuration) await dev.selectConfiguration(1);
 
     const iface = findIface(dev.configuration);
@@ -1458,37 +1627,37 @@ document.getElementById("flash").onclick = async () => {
     try {
       await pico.exclusiveAccess(1);
     } catch (err) {
-      log(`Exclusive access failed (${err.message}); continuing...`);
+      // A rejected command leaves the endpoints halted; reset clears them.
+      log(`Exclusive access failed (${err.message}); resetting and continuing...`);
+      try { await pico.reset(); } catch (_) {}
     }
 
     log("Exit XIP");
     await pico.exitXip();
 
+    // Few large commands instead of one per sector or page: each USB round trip costs more
+    // when the page is hidden (Chrome lowers a background renderer's priority).
+    const eraseChunks = splitEraseRanges(image.ranges);
+    const segments = buildSegments(image.blocks, XFER_CHUNK);
+    const totalBytes = segments.reduce((sum, s) => sum + s.data.length, 0);
+
     if (eraseToggle && eraseToggle.checked) {
       setProgressMode("progress-erase");
       setProgressValue(0);
-      const totalEraseSectors = uf2.ranges.reduce(
-        (sum, r) => sum + Math.ceil((r.end - r.start) / SECTOR),
-        0
-      );
-      let erasedSectors = 0;
+      const totalEraseBytes = eraseChunks.reduce((sum, c) => sum + c.size, 0);
+      const totalEraseSectors = totalEraseBytes / SECTOR;
+      let erasedBytes = 0;
       let lastEraseLogged = -1;
-      log(`Erasing ${totalEraseSectors} sectors...`);
+      log(`Erasing ${totalEraseSectors} sectors in ${eraseChunks.length} commands...`);
 
-      for (const r of uf2.ranges) {
-        log(`Erase 0x${r.start.toString(16)} (${r.end - r.start} bytes)`);
-        for (let addr = r.start; addr < r.end; addr += SECTOR) {
-          await pico.flashErase(addr, SECTOR, 10000);
-          erasedSectors += 1;
-          const progress = Math.round((erasedSectors / totalEraseSectors) * 100);
-          if (shouldUpdateUi() || erasedSectors === totalEraseSectors) {
-            setProgressValue(progress);
-          }
-          if (progress !== lastEraseLogged) {
-            lastEraseLogged = progress;
-            log(`Erase progress: ${progress}% (${erasedSectors}/${totalEraseSectors} sectors)`);
-          }
-          if ((erasedSectors % 8) === 0) await tick();
+      for (const c of eraseChunks) {
+        await pico.flashErase(c.addr, c.size, 5000 + (c.size / SECTOR) * 500);
+        erasedBytes += c.size;
+        const progress = Math.round((erasedBytes / totalEraseBytes) * 100);
+        if (shouldUpdateUi()) setProgressValue(progress);
+        if (progress !== lastEraseLogged) {
+          lastEraseLogged = progress;
+          log(`Erase progress: ${progress}% (${erasedBytes / SECTOR}/${totalEraseSectors} sectors)`);
         }
       }
       setProgressValue(100);
@@ -1497,57 +1666,64 @@ document.getElementById("flash").onclick = async () => {
     }
 
     setProgressMode("progress-write");
-    let i = 0;
+    log(`Writing ${totalBytes} bytes in ${segments.length} commands...`);
+    let writtenBytes = 0;
     let lastWriteLogged = -1;
-    for (const b of uf2.blocks) {
-      i++;
-      const progress = Math.round((i / uf2.blocks.length) * 100);
+    for (const s of segments) {
+      await pico.write(s.addr, s.data, 10000);
+      writtenBytes += s.data.length;
+      const progress = Math.round((writtenBytes / totalBytes) * 100);
       if (shouldUpdateUi()) setProgressValue(progress);
       if (progress !== lastWriteLogged) {
         lastWriteLogged = progress;
         log(`Write progress: ${progress}%`);
       }
-      await pico.write(b.addr, b.data);
-      if (i % 32 === 0) await tick();
     }
+    // The RP2040 bootrom reports a failed write only on the next command; ask for the status.
+    await pico.checkStatus("Write");
+    setProgressValue(100);
 
     if (verifyToggle && verifyToggle.checked) {
       log("Verifying written data...");
       setProgressMode("progress-verify");
-      let v = 0;
+      let verifiedBytes = 0;
       let lastVerifyLogged = -1;
-      for (const b of uf2.blocks) {
-        v++;
-        const progress = Math.round((v / uf2.blocks.length) * 100);
+      for (const s of segments) {
+        const expected = s.data;
+        const readBack = await pico.read(s.addr, expected.length, 10000);
+        if (!readBack || readBack.length !== expected.length) {
+          throw new Error(`Verification failed at 0x${s.addr.toString(16)} (read length mismatch)`);
+        }
+        for (let idx = 0; idx < expected.length; idx += 1) {
+          if (readBack[idx] !== expected[idx]) {
+            throw new Error(`Verification failed at 0x${(s.addr + idx).toString(16)}`);
+          }
+        }
+        verifiedBytes += expected.length;
+        const progress = Math.round((verifiedBytes / totalBytes) * 100);
         if (shouldUpdateUi()) setProgressValue(progress);
         if (progress !== lastVerifyLogged) {
           lastVerifyLogged = progress;
           log(`Verify progress: ${progress}%`);
         }
-        const expected = new Uint8Array(b.data);
-        const readBack = await pico.read(b.addr, expected.length, 5000);
-        if (!readBack || readBack.length !== expected.length) {
-          throw new Error(`Verification failed at 0x${b.addr.toString(16)} (read length mismatch)`);
-        }
-        for (let idx = 0; idx < expected.length; idx += 1) {
-          if (readBack[idx] !== expected[idx]) {
-            throw new Error(`Verification failed at 0x${(b.addr + idx).toString(16)}`);
-          }
-        }
-        if (v % 32 === 0) await tick();
       }
+      setProgressValue(100);
       log("Verification successful.");
     }
 
-    showFlashSuccess();
-
     log("Reboot");
+    // The board disconnects when it restarts: expect it before the command goes out.
+    awaitingPostFlashConfirm = true;
+    let rebooted = true;
     try {
       await pico.rebootToApp(500);
       log("Reboot command sent (device may disconnect immediately).");
     } catch (e) {
-      log(`Reboot command failed (${e.message}). You can unplug the device manually.`);
+      rebooted = false;
+      log(`Reboot command failed (${e.message}). Unplug the board and plug it back in to start the new firmware.`);
     }
+    showFlashSuccess(meta);
+    if (!rebooted) setHelp(HELP.doneNoReboot);
 
   } catch (e) {
     awaitingPostFlashConfirm = false;
@@ -1559,8 +1735,13 @@ document.getElementById("flash").onclick = async () => {
       try {
         await pico.close();
       } catch (_) {}
+    } else if (openedDevice) {
+      try {
+        await openedDevice.close();
+      } catch (_) {}
     }
     flashingActive = false;
+    setSelectionLocked(false);
     updateFlashEnabled();
   }
 };
@@ -1580,17 +1761,24 @@ if (flashAgainBtn) {
 }
 
 if (flashAnotherBtn) {
-  flashAnotherBtn.addEventListener("click", () => {
+  flashAnotherBtn.addEventListener("click", async () => {
     awaitingPostFlashConfirm = false;
-    // Keep the loaded firmware, reset device state for a new flash.
-    bootselDetected = false;
-    bootselPermitted = false;
+    // Keep the loaded firmware. A board of the same MCU that is already plugged in and permitted
+    // (it may have been plugged in while step 4 was showing) is ready to flash as it is.
     flashingActive = false;
     setProgressValue(0);
     setProgressMode("progress-write");
     setStepState(step3El, [step1El, step2El]);
     setStepHeader(step3El, "Ready");
-    setHelp(helpStep3());
+    setStepHeader(step4El, "Pending");
+    const devices = navigator.usb ? await navigator.usb.getDevices() : [];
+    const next = devices.find(dev => getMcuForDevice(dev) === detectedMcu) || null;
+    grantedUsbDevice = next;
+    bootselDetected = !!next;
+    bootselPermitted = !!next;
+    bootselIsRp2040 = !!next && next.productId === PICOBOOT_PID_RP2040;
+    if (next) log(`Detected device: ${describeDevice(next)}`);
+    setHelp(next ? HELP.boardReady : HELP.nextBoard);
     updateFlashEnabled();
   });
 }
@@ -1598,9 +1786,9 @@ if (flashAnotherBtn) {
 async function detectBootselDevices() {
   if (!navigator.usb) return;
   const devices = await navigator.usb.getDevices();
-  bootselPermitted = devices.some(dev => dev.vendorId === VID);
+  bootselPermitted = devices.some(isBootselCandidate);
   grantedUsbDevice = devices.find(isBootselCandidate) || null;
-  bootselIsRp2040 = devices.some(dev => dev.vendorId === VID && dev.productId === PICOBOOT_PID_RP2040);
+  bootselIsRp2040 = devices.some(dev => isBootselCandidate(dev) && dev.productId === PICOBOOT_PID_RP2040);
   if (grantedUsbDevice) {
     const newMcu = getMcuForDevice(grantedUsbDevice);
     const changed = applyDetectedMcu(newMcu, { resetSelection: detectedMcu !== null, announceChange: detectedMcu !== null });
@@ -1624,7 +1812,7 @@ async function detectBootselDevices() {
 
 if (webUsbSupported && navigator.usb) {
   navigator.usb.addEventListener("connect", event => {
-    if (event.device && event.device.vendorId === VID) {
+    if (isBootselCandidate(event.device)) {
       if (awaitingPostFlashConfirm) {
         grantedUsbDevice = event.device;
         bootselDetected = true;
@@ -1641,7 +1829,23 @@ if (webUsbSupported && navigator.usb) {
       bootselDetected = true;
       bootselIsRp2040 = event.device.productId === PICOBOOT_PID_RP2040;
       const newMcu = getMcuForDevice(event.device);
+      if (newMcu && newMcu === detectedMcu && uf2) {
+        // Same MCU and a firmware is loaded (the next board of a batch): stay at step 3, ready
+        // to flash. A connect event only reports devices this page is already permitted to use.
+        bootselPermitted = true;
+        setStepState(step3El, [step1El, step2El]);
+        setStepHeader(step3El, "Ready");
+        setStepHeader(step4El, "Pending");
+        setHelp(HELP.boardReady);
+        if (deviceWarningEl) {
+          deviceWarningEl.style.display = bootselIsRp2040 ? "block" : "none";
+        }
+        log(`Detected device: ${describeDevice(event.device)}`);
+        updateFlashEnabled();
+        return;
+      }
       if (newMcu) {
+        bootselPermitted = true; // connect events only report devices this page may already use
         const changed = applyDetectedMcu(newMcu, { resetSelection: detectedMcu !== null, announceChange: detectedMcu !== null });
         setStepState(step2El, [step1El]);
         setStep1Header();
@@ -1661,7 +1865,7 @@ if (webUsbSupported && navigator.usb) {
   });
 
   navigator.usb.addEventListener("disconnect", event => {
-    if (event.device && event.device.vendorId === VID) {
+    if (isBootselCandidate(event.device)) {
       if (awaitingPostFlashConfirm) {
         grantedUsbDevice = null;
         bootselDetected = false;
@@ -1671,7 +1875,14 @@ if (webUsbSupported && navigator.usb) {
         updateFlashEnabled();
         return;
       }
-      if (grantedUsbDevice && event.device === grantedUsbDevice) {
+      if (grantedUsbDevice && event.device === grantedUsbDevice && uf2 && !flashingActive) {
+        // A firmware is loaded and nothing is running: keep it and the MCU for the next board.
+        grantedUsbDevice = null;
+        setStepState(step3El, [step1El, step2El]);
+        setStepHeader(step3El, "Ready");
+        setHelp(HELP.nextBoard);
+        log("Board unplugged. The firmware stays loaded for the next board.");
+      } else if (grantedUsbDevice && event.device === grantedUsbDevice) {
         grantedUsbDevice = null;
         applyDetectedMcu(null, { resetSelection: true });
         setHelp(HELP.unplugged);
@@ -1694,7 +1905,7 @@ if (webUsbSupported && navigator.usb) {
   detectBootselDevices();
 }
 
-loadFirmwareCatalog();
+loadFirmwareCatalog().catch(() => {}); // failure is logged and shown in the helper box
 updateMcuDetectedLabel();
 
 function describeDevice(device) {
@@ -1704,7 +1915,11 @@ function describeDevice(device) {
   return `RP2 device (PID 0x${device.productId.toString(16).padStart(4, "0")})`;
 }
 
-async function parseUF2(buf, onProgress) {
+// Every check that can reject an image runs here, at Load, so nothing is erased for an image
+// that cannot be written: per family every block number present, only the families the MCU's
+// bootrom accepts (a file with other families keeps only the matching ones), and every flash
+// block 256-byte aligned inside the flash window.
+async function parseUF2(buf, onProgress, mcu) {
   if (buf.byteLength % 512) throw new Error("Bad UF2 size");
 
   const dv = new DataView(buf);
@@ -1712,13 +1927,20 @@ async function parseUF2(buf, onProgress) {
   const ranges = [];
   const totalBlocks = buf.byteLength / 512;
   let lastProgress = -1;
-  let expectedNumBlocks = null;
-  const blockNumbers = new Set();
+  const allowedFamilies = mcu ? UF2_FAMILIES[mcu] : null;
+  const families = new Map(); // family id (0 = none) -> { numBlocks, seen: Set }
+  let otherFamilyBlocks = 0;
 
   for (let o = 0, idx = 0; o < buf.byteLength; o += 512, idx += 1) {
     if (dv.getUint32(o, true) !== UF2_MAGIC) throw new Error("Bad UF2 magic");
     if (dv.getUint32(o + 4, true) !== UF2_MAGIC2) throw new Error("Bad UF2 magic2");
     if (dv.getUint32(o + 508, true) !== UF2_END) throw new Error("Bad UF2 end magic");
+
+    const progress = Math.floor(((idx + 1) / totalBlocks) * 100);
+    if (progress !== lastProgress) {
+      lastProgress = progress;
+      if (onProgress) onProgress(progress);
+    }
 
     const flags = dv.getUint32(o + 8, true);
     if (flags & UF2_FLAG_NOFLASH) continue;
@@ -1730,46 +1952,62 @@ async function parseUF2(buf, onProgress) {
     if (size <= 0 || size > 476) throw new Error("Invalid UF2 payload size");
 
     if (ADVANCED_UF2_VALIDATION) {
-      if (expectedNumBlocks === null) expectedNumBlocks = numBlocks;
-      if (numBlocks !== expectedNumBlocks) {
-        throw new Error("UF2 block count mismatch");
+      if (flags & UF2_FLAG_FILE_CONTAINER) {
+        throw new Error("UF2 file container not supported");
+      }
+      const familyId = (flags & UF2_FLAG_FAMILY_ID) ? dv.getUint32(o + 28, true) : 0;
+      if ((flags & UF2_FLAG_FAMILY_ID) && !familyId) {
+        throw new Error("UF2 family ID flag set but ID missing");
+      }
+      if (familyId && allowedFamilies && !allowedFamilies.includes(familyId)) {
+        otherFamilyBlocks += 1;
+        continue;
+      }
+      if (isRp2350E10Block(dv, o, familyId, blockNo, numBlocks)) {
+        continue; // ignored, as picotool and the bootrom do
       }
       if (blockNo >= numBlocks) {
         throw new Error("UF2 block number out of range");
       }
-      blockNumbers.add(blockNo);
-      if (flags & UF2_FLAG_FILE_CONTAINER) {
-        throw new Error("UF2 file container not supported");
+      let family = families.get(familyId);
+      if (!family) {
+        family = { numBlocks, seen: new Set() };
+        families.set(familyId, family);
       }
-      if (flags & UF2_FLAG_FAMILY_ID) {
-        const familyId = dv.getUint32(o + 28, true);
-        if (!familyId) {
-          throw new Error("UF2 family ID flag set but ID missing");
-        }
+      if (numBlocks !== family.numBlocks) {
+        throw new Error("UF2 block count mismatch");
       }
+      family.seen.add(blockNo);
     }
 
     if (addr < FLASH_BASE) addr += FLASH_BASE;
+    if (addr & (PAGE - 1)) {
+      throw new Error(`UF2 block at 0x${addr.toString(16)} is not 256-byte aligned`);
+    }
+    if (addr < FLASH_BASE || addr + PAGE > FLASH_END) {
+      throw new Error(`UF2 block at 0x${addr.toString(16)} is outside the flash`);
+    }
 
+    // Like the bootrom's own drive copy, program each block as its full 256-byte payload: the
+    // bootrom programs whole pages, and sending only `size` bytes would fill the rest of the
+    // page from whatever its buffer held before.
     blocks.push({
       addr,
-      data: buf.slice(o + 32, o + 32 + size)
+      data: buf.slice(o + 32, o + 32 + PAGE)
     });
 
     const start = addr & ~(SECTOR - 1);
-    const end = (addr + size + SECTOR - 1) & ~(SECTOR - 1);
+    const end = (addr + PAGE + SECTOR - 1) & ~(SECTOR - 1);
     ranges.push({ start, end });
-
-    const progress = Math.floor(((idx + 1) / totalBlocks) * 100);
-    if (progress !== lastProgress) {
-      lastProgress = progress;
-      if (onProgress) onProgress(progress);
-    }
-    if ((o & 0x7fff) === 0) await tick();
   }
 
-  if (ADVANCED_UF2_VALIDATION && expectedNumBlocks !== null) {
-    if (blockNumbers.size === 0) throw new Error("UF2 contains no flashable blocks");
+  if (blocks.length === 0) {
+    throw new Error(otherFamilyBlocks ? `the file is not for the ${mcu}` : "UF2 contains no flashable blocks");
+  }
+  for (const family of families.values()) {
+    if (family.seen.size !== family.numBlocks) {
+      throw new Error(`UF2 is incomplete: ${family.numBlocks - family.seen.size} of ${family.numBlocks} blocks missing`);
+    }
   }
 
   blocks.sort((a, b) => a.addr - b.addr);
@@ -1786,6 +2024,56 @@ async function parseUF2(buf, onProgress) {
   }
 
   return { blocks, ranges: merged };
+}
+
+// picotool puts this block in front of RP2350 images to work around the RP2350-E10 erratum of
+// the A2 bootrom's drive copy: absolute family, block 0 of 2, 256 bytes of 0xEF (normally at
+// 0x10ffff00). It carries no firmware; flashing it would erase the top sector of the flash.
+function isRp2350E10Block(dv, o, familyId, blockNo, numBlocks) {
+  if (familyId !== 0xe48bff57 || blockNo !== 0 || numBlocks !== 2) return false;
+  if (dv.getUint32(o + 16, true) !== PAGE) return false;
+  for (let i = 0; i < PAGE; i += 1) {
+    if (dv.getUint8(o + 32 + i) !== 0xef) return false;
+  }
+  return true;
+}
+
+// Split the merged erase ranges into commands of at most ERASE_CHUNK, on ERASE_CHUNK boundaries.
+function splitEraseRanges(ranges) {
+  const chunks = [];
+  for (const r of ranges) {
+    for (let addr = r.start; addr < r.end;) {
+      const next = Math.min(r.end, (addr + ERASE_CHUNK) & ~(ERASE_CHUNK - 1));
+      chunks.push({ addr, size: next - addr });
+      addr = next;
+    }
+  }
+  return chunks;
+}
+
+// Join address-contiguous blocks (sorted by address) into segments of at most maxLen bytes.
+function buildSegments(blocks, maxLen) {
+  const groups = [];
+  let cur = null;
+  for (const b of blocks) {
+    const data = new Uint8Array(b.data);
+    if (cur && b.addr === cur.addr + cur.len && cur.len + data.length <= maxLen) {
+      cur.parts.push(data);
+      cur.len += data.length;
+    } else {
+      cur = { addr: b.addr, len: data.length, parts: [data] };
+      groups.push(cur);
+    }
+  }
+  return groups.map(g => {
+    const data = new Uint8Array(g.len);
+    let off = 0;
+    for (const p of g.parts) {
+      data.set(p, off);
+      off += p.length;
+    }
+    return { addr: g.addr, data };
+  });
 }
 
 function findIface(cfg) {
@@ -1815,10 +2103,6 @@ function findIface(cfg) {
   return null;
 }
 
-async function tick() {
-  return new Promise(r => setTimeout(r, 0));
-}
-
 function withTimeout(promise, ms, label) {
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -1839,6 +2123,7 @@ class PicoTool {
     this.outEndpoint = outEndpoint;
     this.inEndpoint = inEndpoint;
     this.token = 1;
+    this.stalled = new Set(); // directions that returned "stall"; cleared by reset()
   }
 
   async open() {
@@ -1849,7 +2134,16 @@ class PicoTool {
     try { await this.device.close(); } catch (_) {}
   }
 
+  // Like picotool's picoboot_reset: clear the host side of any endpoint that stalled (the
+  // bootrom's reset request clears only the device side), then reset the PicoBoot interface.
   async reset() {
+    for (const direction of this.stalled) {
+      const endpoint = direction === "in" ? this.inEndpoint : this.outEndpoint;
+      try {
+        await withTimeout(this.device.clearHalt(direction, endpoint), 3000, "clearHalt");
+      } catch (_) {}
+    }
+    this.stalled.clear();
     await withTimeout(this.device.controlTransferOut({
       requestType: "vendor",
       recipient: "interface",
@@ -1907,16 +2201,15 @@ class PicoTool {
   static isExpectedDisconnectError(e) {
     // On reboot, WebUSB often throws because the device disconnects
     // before the status stage completes. Treat that as success.
+    // Only WebUSB's own disconnect errors count: the page's timeout and stall messages also
+    // mention "transfer" and must not be mistaken for a reboot.
     const name = e?.name || "";
     const msg = (e?.message || "").toLowerCase();
     return (
       name === "NetworkError" ||
       name === "NotFoundError" ||
       name === "AbortError" ||
-      msg.includes("disconnected") ||
-      msg.includes("device") ||
-      msg.includes("transfer") ||
-      msg.includes("not found")
+      msg.includes("disconnected")
     );
   }
 
@@ -1928,12 +2221,52 @@ class PicoTool {
     await this.runCmd(CMD_ERASE, cmd, undefined, timeoutMs);
   }
 
-  async write(addr, data) {
+  async write(addr, data, timeoutMs) {
     const cmd = new ArrayBuffer(8);
     const view = new DataView(cmd);
     view.setUint32(0, addr, true);
     view.setUint32(4, data.byteLength, true);
-    await this.runCmd(CMD_WRITE, cmd, data);
+    await this.runCmd(CMD_WRITE, cmd, data, timeoutMs);
+  }
+
+  // GET_COMMAND_STATUS: { token, code, cmdId, inProgress } of the last command.
+  async getCmdStatus() {
+    const result = await withTimeout(this.device.controlTransferIn({
+      requestType: "vendor",
+      recipient: "interface",
+      request: PICOBOOT_IF_CMD_STATUS,
+      value: 0x00,
+      index: this.iface
+    }, 16), 3000, "controlTransferIn(status)");
+    if (result.status !== "ok" || !result.data || result.data.byteLength < 16) {
+      throw new Error(`Command status read failed (${result.status})`);
+    }
+    const view = result.data;
+    return {
+      token: view.getUint32(0, true),
+      code: view.getUint32(4, true),
+      cmdId: view.getUint8(8),
+      inProgress: !!view.getUint8(9)
+    };
+  }
+
+  async checkStatus(label) {
+    const st = await this.getCmdStatus();
+    if (st.code !== 0) {
+      throw new Error(`${label} rejected by the bootrom (${PICOBOOT_STATUS_NAMES[st.code] || st.code})`);
+    }
+  }
+
+  // WebUSB reports a stalled transfer as a result, not an error: turn it into one.
+  async expectOk(result, label, direction) {
+    if (result && result.status === "ok") return;
+    if (result && result.status === "stall") this.stalled.add(direction);
+    let reason = "";
+    try {
+      const st = await this.getCmdStatus();
+      reason = `, bootrom status ${PICOBOOT_STATUS_NAMES[st.code] || st.code}`;
+    } catch (_) {}
+    throw new Error(`${label} failed (${result ? result.status : "no result"}${reason})`);
   }
 
   async exitXip() {
@@ -1971,7 +2304,11 @@ class PicoTool {
       new Uint8Array(cmd, 16, src.length).set(src);
     }
 
-    await withTimeout(this.device.transferOut(this.outEndpoint, cmd), timeoutMs, "transferOut(cmd)");
+    const name = `Command 0x${cmdId.toString(16)}`;
+    await this.expectOk(
+      await withTimeout(this.device.transferOut(this.outEndpoint, cmd), timeoutMs, "transferOut(cmd)"),
+      `${name}: transferOut(cmd)`, "out"
+    );
 
     let transferInResult;
     if (transferLengthOrData !== undefined) {
@@ -1981,27 +2318,30 @@ class PicoTool {
           timeoutMs,
           "transferIn(data)"
         );
+        await this.expectOk(transferInResult, `${name}: transferIn(data)`, "in");
       } else {
-        await withTimeout(
+        await this.expectOk(await withTimeout(
           this.device.transferOut(this.outEndpoint, transferLengthOrData),
           timeoutMs,
           "transferOut(data)"
-        );
+        ), `${name}: transferOut(data)`, "out");
       }
     }
 
     if (cmdId & 0x80) {
-      await withTimeout(
+      await this.expectOk(await withTimeout(
         this.device.transferOut(this.outEndpoint, new Uint8Array(0)),
         timeoutMs,
         "transferOut(ack zlp)"
-      );
+      ), `${name}: transferOut(ack)`, "out");
     } else {
-      transferInResult = await withTimeout(
+      const ack = await withTimeout(
         this.device.transferIn(this.inEndpoint, 64),
         timeoutMs,
         "transferIn(status)"
       );
+      await this.expectOk(ack, `${name}: transferIn(status)`, "in");
+      if (transferInResult === undefined) transferInResult = ack;
     }
 
     return transferInResult ? new Uint8Array(transferInResult.data.buffer) : null;
