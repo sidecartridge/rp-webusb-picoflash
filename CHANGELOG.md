@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.0.0 - unreleased
+## v1.0.0 - 2026-12-01
 
 The first versioned release of the installer.
 
